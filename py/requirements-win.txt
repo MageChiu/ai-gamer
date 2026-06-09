@@ -1,0 +1,5 @@
+# Windows 专属依赖（仅在 Windows 上安装）
+pywin32>=306
+pygetwindow>=0.0.9
+pydirectinput>=1.0.4
+keyboard>=0.13.5
