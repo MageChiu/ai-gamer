@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-import threading
+import sys
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 from typing import List, Optional
@@ -15,6 +15,11 @@ from ..core.recorder import Recorder
 from ..core.storage import default_scripts_dir, load_script, save_script
 from ..platform import get_platform
 from ..platform.base import WindowInfo
+
+
+# macOS 上同时跑多个 pynput Listener + Tkinter 容易触发 ObjC 层 trace trap，
+# 因此开发期在 mac 上暂不启用全局热键，仅用界面按钮控制。
+ENABLE_GLOBAL_HOTKEYS = sys.platform != "darwin"
 
 
 class MainWindow:
@@ -34,12 +39,14 @@ class MainWindow:
 
         self._build_ui()
 
-        # 全局热键
-        self._hotkeys = HotkeyManager()
-        self._hotkeys.bind("f9", self._on_hotkey_record)
-        self._hotkeys.bind("f10", self._on_hotkey_play)
-        self._hotkeys.bind("esc", self._on_hotkey_stop)
-        self._hotkeys.start()
+        # 全局热键（macOS 上禁用，避免与录制 Listener 冲突触发 trace trap）
+        self._hotkeys: Optional[HotkeyManager] = None
+        if ENABLE_GLOBAL_HOTKEYS:
+            self._hotkeys = HotkeyManager()
+            self._hotkeys.bind("f9", self._on_hotkey_record)
+            self._hotkeys.bind("f10", self._on_hotkey_play)
+            self._hotkeys.bind("esc", self._on_hotkey_stop)
+            self._hotkeys.start()
 
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self._refresh_windows()
@@ -61,14 +68,34 @@ class MainWindow:
         )
 
         # 中部：录制 / 回放控制
-        frm_ctrl = ttk.LabelFrame(self.root, text="操作 (热键: F9 录制 / F10 回放 / Esc 停止)")
+        ctrl_title = (
+            "操作 (热键: F9 录制 / F10 回放 / Esc 停止)"
+            if ENABLE_GLOBAL_HOTKEYS
+            else "操作 (macOS 暂不启用全局热键，请使用界面按钮)"
+        )
+        frm_ctrl = ttk.LabelFrame(self.root, text=ctrl_title)
         frm_ctrl.pack(fill="x", **pad)
 
-        self.btn_record = ttk.Button(frm_ctrl, text="开始录制 (F9)", command=self._toggle_record)
+        self.btn_record = ttk.Button(frm_ctrl, text="开始录制", command=self._toggle_record)
         self.btn_record.pack(side="left", padx=8, pady=8)
 
-        self.btn_play = ttk.Button(frm_ctrl, text="回放 (F10)", command=self._toggle_play)
+        self.btn_play = ttk.Button(frm_ctrl, text="回放", command=self._toggle_play)
         self.btn_play.pack(side="left", padx=8, pady=8)
+
+        # 回放次数设置
+        ttk.Label(frm_ctrl, text="次数:").pack(side="left", padx=(16, 2), pady=8)
+        self.var_repeat = tk.StringVar(value="1")
+        self.spn_repeat = ttk.Spinbox(
+            frm_ctrl, from_=1, to=9999, width=5, textvariable=self.var_repeat
+        )
+        self.spn_repeat.pack(side="left", padx=2, pady=8)
+
+        self.var_loop_forever = tk.BooleanVar(value=False)
+        self.chk_loop = ttk.Checkbutton(
+            frm_ctrl, text="无限循环", variable=self.var_loop_forever,
+            command=self._on_loop_toggle
+        )
+        self.chk_loop.pack(side="left", padx=8, pady=8)
 
         ttk.Button(frm_ctrl, text="保存脚本…", command=self._save_script).pack(
             side="left", padx=8, pady=8
@@ -104,6 +131,23 @@ class MainWindow:
     def _set_status(self, s: str) -> None:
         self.root.after(0, lambda: self.var_status.set(s))
 
+    def _on_loop_toggle(self) -> None:
+        """勾选/取消「无限循环」时禁用/启用次数输入框。"""
+        if self.var_loop_forever.get():
+            self.spn_repeat.configure(state="disabled")
+        else:
+            self.spn_repeat.configure(state="normal")
+
+    def _get_repeat_count(self) -> int:
+        """获取用户设置的回放次数。0=无限循环。"""
+        if self.var_loop_forever.get():
+            return 0
+        try:
+            n = int(self.var_repeat.get())
+            return max(n, 1)
+        except ValueError:
+            return 1
+
     # ---------- 窗口选择 ----------
     def _refresh_windows(self) -> None:
         try:
@@ -137,17 +181,21 @@ class MainWindow:
                 self._recorder = Recorder(self.platform, self._selected_window)
                 self._recorder.start()
             except Exception as e:
-                messagebox.showerror("错误", f"启动录制失败: {e}")
+                # 同时把异常打到终端，方便看到完整栈
+                import traceback
+                traceback.print_exc()
+                self._log(f"启动录制失败: {e}")
+                messagebox.showerror("错误", f"启动录制失败:\n{e}")
                 self._recorder = None
                 return
-            self.btn_record.configure(text="停止录制 (F9)")
+            self.btn_record.configure(text="停止录制")
             self._set_status("录制中…")
             self._log(f"开始录制: {self._selected_window.title}")
         else:
             script = self._recorder.stop()
             self._recorder = None
             self._script = script
-            self.btn_record.configure(text="开始录制 (F9)")
+            self.btn_record.configure(text="开始录制")
             self._set_status(f"录制完成，共 {len(script.events)} 个事件")
             self._log(f"录制结束，事件数 = {len(script.events)}")
 
@@ -159,8 +207,15 @@ class MainWindow:
         if self._script is None or not self._script.events:
             messagebox.showwarning("提示", "当前没有可用的脚本，请先录制或加载")
             return
+        repeat = self._get_repeat_count()
         try:
-            self._player = Player(self.platform, self._script, on_finish=self._on_play_done)
+            self._player = Player(
+                self.platform,
+                self._script,
+                repeat=repeat,
+                on_finish=self._on_play_done,
+                on_loop=self._on_play_loop,
+            )
             self._player.start()
         except WindowNotFoundError as e:
             messagebox.showerror("回放失败", str(e))
@@ -170,15 +225,27 @@ class MainWindow:
             messagebox.showerror("错误", f"启动回放失败: {e}")
             self._player = None
             return
-        self.btn_play.configure(text="停止回放 (F10)")
-        self._set_status("回放中…")
-        self._log("开始回放")
+        self.btn_play.configure(text="停止回放")
+        total_str = "无限" if repeat == 0 else str(repeat)
+        self._set_status(f"回放中… (第 1/{total_str} 轮)")
+        self._log(f"开始回放，共 {total_str} 轮")
+
+    def _on_play_loop(self, current: int, total: int) -> None:
+        total_str = "无限" if total == 0 else str(total)
+        self._set_status(f"回放中… (第 {current}/{total_str} 轮)")
+        self._log(f"回放第 {current}/{total_str} 轮")
 
     def _on_play_done(self, completed: bool) -> None:
         def _ui():
-            self.btn_play.configure(text="回放 (F10)")
-            self._set_status("回放完成" if completed else "回放被中断")
-            self._log("回放完成" if completed else "回放被中断")
+            self.btn_play.configure(text="回放")
+            if completed:
+                total = self._get_repeat_count()
+                total_str = "无限" if total == 0 else str(total)
+                self._set_status(f"回放完成 ({total_str} 轮)")
+                self._log("回放完成")
+            else:
+                self._set_status("回放被中断")
+                self._log("回放被中断")
 
         self.root.after(0, _ui)
         self._player = None
@@ -240,7 +307,8 @@ class MainWindow:
                 self._recorder.stop()
             if self._player is not None:
                 self._player.stop()
-            self._hotkeys.stop()
+            if self._hotkeys is not None:
+                self._hotkeys.stop()
         finally:
             self.root.destroy()
 

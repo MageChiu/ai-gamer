@@ -47,11 +47,20 @@ class Player:
         self,
         platform: Platform,
         script: Script,
+        repeat: int = 1,
         on_finish: Optional[Callable[[bool], None]] = None,
+        on_loop: Optional[Callable[[int, int], None]] = None,
     ) -> None:
+        """
+        repeat: 回放次数。0 表示无限循环，正整数表示重复指定次数。
+        on_loop: 每轮回放开始时的回调 (current_round_1based, total_rounds)，
+                 total_rounds 为 0 时代表无限循环。
+        """
         self._platform = platform
         self._script = script
+        self._repeat = max(repeat, 0)
         self._on_finish = on_finish
+        self._on_loop = on_loop
 
         self._mouse = mouse.Controller()
         self._kb = keyboard.Controller()
@@ -59,6 +68,7 @@ class Player:
         self._thread: Optional[threading.Thread] = None
         self._stop_flag = threading.Event()
         self._target_window: Optional[WindowInfo] = None
+        self._current_round: int = 0
 
     # ---------- 生命周期 ----------
     def start(self) -> None:
@@ -94,11 +104,15 @@ class Player:
     def is_running(self) -> bool:
         return self._thread is not None and self._thread.is_alive()
 
+    @property
+    def current_round(self) -> int:
+        return self._current_round
+
     # ---------- 内部 ----------
     def _run(self) -> None:
         completed = False
         try:
-            self._play_loop()
+            self._do_repeat()
             completed = not self._stop_flag.is_set()
         finally:
             if self._on_finish is not None:
@@ -107,7 +121,26 @@ class Player:
                 except Exception:
                     pass
 
-    def _play_loop(self) -> None:
+    def _do_repeat(self) -> None:
+        """按 repeat 设置循环回放。"""
+        round_idx = 0
+        while True:
+            if self._stop_flag.is_set():
+                return
+            round_idx += 1
+            self._current_round = round_idx
+            if self._on_loop is not None:
+                try:
+                    self._on_loop(round_idx, self._repeat)
+                except Exception:
+                    pass
+            self._play_once()
+            # 检查是否还需要继续
+            if self._repeat != 0 and round_idx >= self._repeat:
+                break
+
+    def _play_once(self) -> None:
+        """回放一遍脚本中的所有事件。"""
         events = self._script.events
         if not events:
             return
